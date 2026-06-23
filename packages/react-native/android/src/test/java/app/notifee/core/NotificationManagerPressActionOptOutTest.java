@@ -25,10 +25,17 @@ import android.app.Notification;
 import android.app.NotificationChannel;
 import android.content.Context;
 import android.os.Bundle;
+import app.notifee.core.event.InitialNotificationEvent;
+import app.notifee.core.event.MainComponentEvent;
+import app.notifee.core.event.NotificationEvent;
 import app.notifee.core.model.NotificationModel;
 import com.google.common.util.concurrent.ListenableFuture;
 import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.TimeUnit;
+import org.greenrobot.eventbus.Subscribe;
+import org.greenrobot.eventbus.ThreadMode;
+import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -42,11 +49,15 @@ import org.robolectric.shadows.ShadowNotificationManager;
 @Config(sdk = 34)
 public class NotificationManagerPressActionOptOutTest {
   private static final String CHANNEL_ID = "press-action-opt-out-test-channel";
+  private NotificationEventCapture capture;
 
   @Before
   public void setUp() {
     Context context = RuntimeEnvironment.getApplication();
     ContextHolder.setApplicationContext(context);
+    clearStickyEvents();
+    capture = new NotificationEventCapture();
+    EventBus.register(capture);
     Shadows.shadowOf(RuntimeEnvironment.getApplication())
         .grantPermissions(Manifest.permission.POST_NOTIFICATIONS);
     createChannel(context);
@@ -54,6 +65,64 @@ public class NotificationManagerPressActionOptOutTest {
     android.app.NotificationManager notificationManager =
         (android.app.NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
     notificationManager.cancelAll();
+  }
+
+  @After
+  public void tearDown() {
+    EventBus.unregister(capture);
+    clearStickyEvents();
+  }
+
+  @Test
+  public void displayNotification_actionButtonWithoutLaunch_onAndroid12Plus_staysOnServicePath()
+      throws Exception {
+    Notification notification =
+        displayNotification(buildNotificationModelWithNoLaunchAction("action-no-launch"));
+
+    assertNotNull("action array must be present", notification.actions);
+    assertEquals("one action must be built", 1, notification.actions.length);
+    assertNotNull(
+        "action button PendingIntent must be present", notification.actions[0].actionIntent);
+
+    notification.actions[0].actionIntent.send();
+
+    assertEquals("one NotificationEvent should be posted", 1, capture.events.size());
+    NotificationEvent event = capture.events.get(0);
+    assertEquals(NotificationEvent.TYPE_ACTION_PRESS, event.getType());
+    assertEquals("action-no-launch", event.getNotification().getId());
+    assertNotNull("ACTION_PRESS extras should be preserved", event.getExtras());
+    assertPressAction(event.getExtras(), "reply", null, null);
+
+    assertNull(
+        "no-launch Android 12+ action buttons should stay on ReceiverService and not post"
+            + " InitialNotificationEvent",
+        EventBus.getStickyEvent(InitialNotificationEvent.class));
+  }
+
+  @Test
+  public void displayNotification_actionButtonWithLaunch_onAndroid12Plus_keepsActivityPath()
+      throws Exception {
+    Notification notification =
+        displayNotification(buildNotificationModelWithLaunchAction("action-with-launch"));
+
+    assertNotNull("action array must be present", notification.actions);
+    assertEquals("one action must be built", 1, notification.actions.length);
+    assertNotNull(
+        "action button PendingIntent must be present", notification.actions[0].actionIntent);
+
+    notification.actions[0].actionIntent.send();
+
+    InitialNotificationEvent initialNotificationEvent =
+        EventBus.getStickyEvent(InitialNotificationEvent.class);
+    assertNotNull(
+        "launch action should continue to post InitialNotificationEvent",
+        initialNotificationEvent);
+    assertEquals("action-with-launch", initialNotificationEvent.getNotificationModel().getId());
+    assertPressAction(
+        initialNotificationEvent.getExtras(),
+        "reply-launch",
+        TestLaunchActivity.class.getName(),
+        null);
   }
 
   @Test
@@ -161,6 +230,32 @@ public class NotificationManagerPressActionOptOutTest {
     return NotificationModel.fromBundle(notificationBundle);
   }
 
+  private static NotificationModel buildNotificationModelWithNoLaunchAction(String id) {
+    Bundle notificationBundle = buildNotificationBundle(id);
+    Bundle androidBundle = notificationBundle.getBundle("android");
+    ArrayList<Bundle> actions = new ArrayList<>();
+    Bundle action = new Bundle();
+    action.putString("title", "Reply");
+    action.putBundle("pressAction", buildPressAction("reply"));
+    actions.add(action);
+    androidBundle.putParcelableArrayList("actions", actions);
+    return NotificationModel.fromBundle(notificationBundle);
+  }
+
+  private static NotificationModel buildNotificationModelWithLaunchAction(String id) {
+    Bundle notificationBundle = buildNotificationBundle(id);
+    Bundle androidBundle = notificationBundle.getBundle("android");
+    ArrayList<Bundle> actions = new ArrayList<>();
+    Bundle action = new Bundle();
+    action.putString("title", "Reply");
+    Bundle pressAction = buildPressAction("reply-launch");
+    pressAction.putString("launchActivity", TestLaunchActivity.class.getName());
+    action.putBundle("pressAction", pressAction);
+    actions.add(action);
+    androidBundle.putParcelableArrayList("actions", actions);
+    return NotificationModel.fromBundle(notificationBundle);
+  }
+
   private static Bundle buildNotificationBundle(String id) {
     Bundle notificationBundle = new Bundle();
     notificationBundle.putString("id", id);
@@ -177,5 +272,30 @@ public class NotificationManagerPressActionOptOutTest {
     Bundle pressAction = new Bundle();
     pressAction.putString("id", id);
     return pressAction;
+  }
+
+  private static void assertPressAction(
+      Bundle extras, String id, String launchActivity, String mainComponent) {
+    Bundle pressAction = extras.getBundle("pressAction");
+    assertNotNull("pressAction should be present", pressAction);
+    assertEquals(id, pressAction.getString("id"));
+    assertEquals(launchActivity, pressAction.getString("launchActivity"));
+    assertEquals(mainComponent, pressAction.getString("mainComponent"));
+  }
+
+  private static void clearStickyEvents() {
+    EventBus.removeStickEvent(InitialNotificationEvent.class);
+    EventBus.removeStickEvent(MainComponentEvent.class);
+  }
+
+  public static class TestLaunchActivity extends android.app.Activity {}
+
+  public static class NotificationEventCapture {
+    final List<NotificationEvent> events = new ArrayList<>();
+
+    @Subscribe(threadMode = ThreadMode.POSTING)
+    public void onNotificationEvent(NotificationEvent event) {
+      events.add(event);
+    }
   }
 }
